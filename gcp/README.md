@@ -61,6 +61,26 @@ heavy_fallback_machine_types = ["n2-standard-8"]
 
 No pool has a cap: every queued job gets a VM at once. The regional CPU quota is the only limit, so check it for each machine type separately. N2 and E2 quotas are not the same number.
 
+### Spot VMs
+
+Set `spot_enabled = true` to offer Spot on the `gcp-x64-spot` and `gcp-x64-heavy-spot` labels. Each label uses the corresponding pool's machine types and the configured `zones`. If all candidates report no capacity, the controller requests an on-demand VM immediately. Otherwise it requests on-demand after `spot_capacity_timeout_seconds` (default 120). The zones and machine types share this time limit. Set the value to 30 or 60 to shorten the wait.
+
+Spot VMs use the same maximum runtime as on-demand VMs. Compute Engine deletes them on reclaim. The controller gives a Spot VM its runner configuration only after the create succeeds within the time limit. The on-demand fallback serves the original Spot label. Set `spot_enabled = false` to serve that label on-demand for new jobs.
+
+Enable **Actions: Read and write** for the GitHub App before using Spot. The controller requests a job rerun after GitHub completes the workflow and Compute Engine confirms a reclaim during that job. It checks for cancellation and records the request once. GitHub also reruns any jobs that depend on the selected job. Use Spot only for jobs that are safe to repeat.
+
+Use the on-demand label for attempts after the first. This keeps the rerun on an on-demand VM even when idle Spot runners are available.
+
+```yaml
+jobs:
+  check:
+    runs-on: [self-hosted, "${{ github.run_attempt == '1' && 'gcp-x64-spot' || 'gcp-x64' }}"]
+    steps:
+      - run: sleep 300
+```
+
+To test a reclaim, run that job in a private test repository. Confirm that it runs on a Spot VM, then run `gcloud compute instances simulate-maintenance-event VM_NAME --zone ZONE`. Verify that only one rerun request occurs and the second attempt runs on-demand. Repeat with the workflow cancelled to verify that the controller skips the rerun.
+
 ### VM labels for the billing export
 
 Every runner VM carries labels that the Cloud Billing export keeps, so cost can be split without guessing:
@@ -69,6 +89,7 @@ Every runner VM carries labels that the Cloud Billing export keeps, so cost can 
 - `ghr_class`: `heavy` on the heavy pool. A VM without it is a standard VM.
 - `ghr_repo`: the repository name without the owner, from the job.
 - `ghr_job`: the job name from the workflow, lowercased and cut to what Compute Engine allows (letters, digits, `_` and `-`, at most 63 characters). A matrix job name such as `Unit Tests (shard 4)` becomes `unit-tests-shard-4`.
+- `ghr_provisioning`: `spot` or `on-demand` for VMs created for a Spot label. On-demand retry jobs use the ordinary runner labels.
 
 The controller adds `ghr_repo` and `ghr_job` when it creates the VM, because they differ per job and an instance template is shared by every job of its pool. A label with no usable value is left out. VMs created before this change do not carry them, and labels may not apply to billing rows exported before they existed.
 
@@ -182,3 +203,5 @@ Ubuntu 24.04 with Docker Engine, buildx and Compose, git, curl, jq, zip, zstd, P
 ## Costs
 
 You pay for each VM only while its job runs, plus its disk and ephemeral IP. The functions, scheduler and secrets fit in the free tiers at normal volumes. See [Network](#network) for the cost of Cloud NAT.
+
+For the Spot pilot, count distinct reclaimed instance IDs from the controller logs. Divide by the number of Spot VMs created in the same window. Compare billed cost per completed job before and after the pilot using the billing export. Include the associated on-demand fallback and retry costs.

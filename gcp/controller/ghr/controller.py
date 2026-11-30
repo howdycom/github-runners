@@ -8,13 +8,16 @@ import secrets
 import time
 from collections.abc import Callable, Iterable, Mapping
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from . import log
 from .compute import ACTIVE_STATES, FINISHED_STATES, AlreadyExists, ZoneUnavailable, cost_labels, created_at
 from .config import Config, RunnerPool
 from .github import RunnerNameTaken, verify_signature
 from .timestamps import parse_timestamp
+
+if TYPE_CHECKING:
+    from .spot import Spot
 
 # GitHub waits 10 seconds for a webhook response.
 # The repository a queued job came from. GitHub's job JSON does not carry it, so
@@ -37,6 +40,8 @@ RUNNER_GROUP_CACHE_SECONDS = 600
 # two attempts for one job never share a name, and reconcile can tell how old
 # a registration is. GitHub does not report that itself.
 RUNNER_RANDOM_BYTES = 2
+SPOT_ROUTE_LABEL = "ghr_route"
+PROVISIONING_LABEL = "ghr_provisioning"
 # A runner registered this recently may still be waiting for its VM: the
 # webhook registers it before it creates the VM.
 ORPHAN_GRACE_SECONDS = 300
@@ -52,6 +57,7 @@ class StartResult(StrEnum):
     CREATED = "created"
     EXISTS = "exists"
     NO_CAPACITY = "no capacity"
+    QUEUED = "queued"
 
 
 class GitHubPort(Protocol):
@@ -61,14 +67,24 @@ class GitHubPort(Protocol):
     def delete_runner(self, runner_id: int) -> bool: ...
     def repository(self, name: str) -> dict[str, Any]: ...
     def queued_jobs(self, repository: str) -> list[dict[str, Any]]: ...
+    def get_job(self, repository: str, job_id: int) -> dict[str, Any]: ...
+    def get_run(self, repository: str, run_id: int) -> dict[str, Any]: ...
+    def current_jobs(self, repository: str, run_id: int) -> Iterable[dict[str, Any]]: ...
+    def rerun_job(self, repository: str, job_id: int) -> None: ...
 
 
 class ComputePort(Protocol):
     def list_instances(self) -> list[dict[str, Any]]: ...
     def find(self, name: str) -> dict[str, Any] | None: ...
-    def insert(self, zone: str, name: str, template: str, metadata: dict[str, str]) -> dict[str, Any]: ...
+    def insert(
+        self, zone: str, name: str, template: str, metadata: dict[str, str],
+        labels: dict[str, str] | None = None, *, spot_deadline: float | None = None,
+    ) -> dict[str, Any]: ...
     def wait(self, zone: str, operation: dict[str, Any], deadline: float) -> bool: ...
     def delete(self, instance: dict[str, Any]) -> None: ...
+    def wait_for_spot(self, zone: str, operation: dict[str, Any], deadline: float) -> bool: ...
+    def activate_spot(self, zone: str, name: str, instance_id: str, jit_config: str) -> None: ...
+    def was_preempted(self, zone: str, name: str, instance_id: str, started_at: str, completed_at: str) -> bool: ...
 
 
 def pool_for(config: Config, job_labels: Iterable[str]) -> RunnerPool | None:
@@ -93,8 +109,14 @@ def wants_runner(config: Config, job_labels: Iterable[str]) -> bool:
 def vm_class(instance: dict[str, Any]) -> str:
     """standard or heavy. A VM from before the heavy pool has no class and is standard."""
     labels = instance.get("labels") or {}
-    value = labels.get("ghr_class", "standard")
+    value = labels.get(SPOT_ROUTE_LABEL, labels.get("ghr_class", "standard"))
     return value if isinstance(value, str) else "standard"
+
+
+def has_runner_registration(instance: dict[str, Any]) -> bool:
+    if instance.get("labels", {}).get(PROVISIONING_LABEL) != "spot":
+        return True
+    return any(item["key"] == "jit-config" for item in instance.get("metadata", {}).get("items", []))
 
 
 def zone_order(zones: tuple[str, ...], job_id: int, attempt: int = 0) -> list[str]:
@@ -123,6 +145,7 @@ class Controller:
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
         runner_suffix: Callable[[], str] | None = None,
+        spot: Spot | None = None,
     ) -> None:
         self._config = config
         self._github = github
@@ -130,6 +153,7 @@ class Controller:
         self._clock = clock
         self._monotonic = monotonic
         self._runner_suffix = runner_suffix or self._new_runner_suffix
+        self._spot = spot
         self._runner_name = re.compile(
             rf"^({re.escape(config.name_prefix)}-.+)-([0-9a-f]{{8}})[0-9a-f]{{{RUNNER_RANDOM_BYTES * 2}}}$"
         )
@@ -180,21 +204,29 @@ class Controller:
         if action == "queued":
             return self._on_queued(job, payload["repository"])
         if action == "completed":
+            repository = payload.get("repository", {})
+            pool = pool_for(self._config, job.get("labels", []))
+            if self._spot and pool and pool.spot and repository.get("private") is True:
+                self._spot.completed(job, repository["full_name"].rsplit("/", 1)[-1])
             return self._on_completed(job)
         return 202, {"result": "ignored", "reason": f"action {action}"}
 
     def _on_queued(self, job: dict[str, Any], repository: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        if not wants_runner(self._config, job.get("labels", [])):
+        pool = pool_for(self._config, job.get("labels", []))
+        if pool is None:
             return 202, {"result": "ignored", "reason": "labels"}
         if repository.get("private") is not True:
             log.warning("ignored job from a public repository", repository=repository.get("full_name"), job_id=job["id"])
             return 202, {"result": "ignored", "reason": "public repository"}
-        result = self.start_runner(
-            int(job["id"]),
-            self._monotonic() + WEBHOOK_DEADLINE_SECONDS,
-            job_labels=job.get("labels", []),
-            vm_labels=cost_labels(repository.get("full_name"), job.get("name")),
-        )
+        job_id = int(job["id"])
+        labels = cost_labels(repository.get("full_name"), job.get("name"))
+        if self._spot and pool.spot:
+            self._spot.offer(job_id, repository["full_name"].rsplit("/", 1)[-1], pool, self.vm_name(job_id), labels)
+            result = StartResult.QUEUED
+        else:
+            result = self.start_runner(
+                job_id, self._monotonic() + WEBHOOK_DEADLINE_SECONDS, job_labels=job.get("labels", []), vm_labels=labels,
+            )
         return 200, {"result": result}
 
     def _on_completed(self, job: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -237,12 +269,14 @@ class Controller:
         pool = self._config.standard_pool() if job_labels is None else pool_for(self._config, job_labels)
         if pool is None:
             raise ValueError("job labels do not select one runner pool")
+        if pool.spot:
+            vm_labels = {**(vm_labels or {}), SPOT_ROUTE_LABEL: pool.name, PROVISIONING_LABEL: "on-demand"}
         name = name or self.vm_name(job_id)
         # A duplicate delivery costs no GitHub call.
         if self._exists(name):
             return StartResult.EXISTS
 
-        runner_id, jit_config = self._register_runner(name, pool)
+        runner_id, jit_config = self.register_runner(name, pool)
         try:
             result = self._create_vm(
                 job_id, name, jit_config, deadline, attempt, pool, wait_for_start=wait_for_start, vm_labels=vm_labels
@@ -306,7 +340,7 @@ class Controller:
         log.error("no zone had capacity; the job waits for the next reconcile pass", vm=name, zones=self._config.zones)
         return StartResult.NO_CAPACITY
 
-    def _register_runner(self, vm: str, pool: RunnerPool) -> tuple[int, str]:
+    def register_runner(self, vm: str, pool: RunnerPool) -> tuple[int, str]:
         """Registers a runner for the VM under a new, unique name.
 
         A unique name means no request ever has to delete a runner by name,
@@ -332,6 +366,32 @@ class Controller:
         self._group_id = int(group["id"])
         self._group_checked_at = self._clock()
         return self._group_id
+
+    def handle_spot_task(self, task: dict[str, Any]) -> bool:
+        if self._spot is None:
+            return True
+        return self._spot.run(task, self)
+
+    def start_spot_fallback(self, task: dict[str, Any], recovered: bool) -> bool:
+        if self._github.get_job(task["repository"], task["job_id"])["status"] != "queued":
+            return True
+        log.info("requesting on-demand runner for Spot job", job_id=task["job_id"], recovered=recovered)
+        result = self.start_runner(
+            task["job_id"],
+            self._monotonic() + WEBHOOK_DEADLINE_SECONDS,
+            attempt=task.get("attempt", 0),
+            name=task["name"],
+            job_labels=[task["label"]],
+            vm_labels=task["vm_labels"],
+        )
+        if not recovered:
+            try:
+                pending = self._compute.find(task["name"] + "-spot")
+                if pending and not has_runner_registration(pending):
+                    self._compute.delete(pending)
+            except Exception as exc:
+                log.warning("could not clean up unregistered Spot VM", job_id=task["job_id"], detail=str(exc))
+        return result is not StartResult.NO_CAPACITY
 
     # --- Retiring runners -----------------------------------------------------
 
@@ -409,6 +469,11 @@ class Controller:
             # more attempt, so retries move through the zones.
             attempt = max(1, int((now - parse_timestamp(job["created_at"])) // RECONCILE_INTERVAL_SECONDS))
             try:
+                labels = cost_labels(job.get(QUEUED_REPOSITORY_KEY), job.get("name"))
+                if self._spot and pool.spot:
+                    self._spot.offer(int(job["id"]), job[QUEUED_REPOSITORY_KEY], pool, name, labels, attempt)
+                    summary["started"] += 1
+                    continue
                 result = self.start_runner(
                     int(job["id"]),
                     self._monotonic(),
@@ -416,7 +481,7 @@ class Controller:
                     job_labels=job.get("labels", []),
                     name=name,
                     wait_for_start=False,
-                    vm_labels=cost_labels(job.get(QUEUED_REPOSITORY_KEY), job.get("name")),
+                    vm_labels=labels,
                 )
             except Exception as exc:
                 summary["errors"] += 1
@@ -446,7 +511,8 @@ class Controller:
         vm_names = {instance["name"] for instance in instances}
         spare: dict[str, set[str]] = {}
         for instance in instances:
-            if instance["status"] in ACTIVE_STATES and not any(r["busy"] for r in runners.get(instance["name"], [])):
+            if (instance["status"] in ACTIVE_STATES and has_runner_registration(instance)
+                    and not any(r["busy"] for r in runners.get(instance["name"], []))):
                 spare.setdefault(vm_class(instance), set()).add(instance["name"])
 
         waiting: list[tuple[dict[str, Any], RunnerPool]] = []

@@ -15,6 +15,7 @@ RUNNER_DIR="${GHR_RUNNER_DIR:-/opt/actions-runner}"
 RUNNER_USER=runner
 INSTALLED_MARKER="${GHR_INSTALLED_MARKER:-/etc/ghr-installed}"
 IDLE_POLL_SECONDS="${GHR_IDLE_POLL_SECONDS:-5}"
+SPOT_JIT_TIMEOUT_SECONDS=180
 BAKE_GRACE_SECONDS=60
 # System Node, as on a GitHub-hosted runner: some jobs run `node` or a global
 # `npm install` without actions/setup-node. Jobs that need another version
@@ -188,7 +189,16 @@ bake() {
 
 run_one_job() {
   local jit_config
-  if ! jit_config="$(metadata jit-config)"; then
+  if [ "$(metadata ghr-await-jit || true)" = "true" ]; then
+    local jit_deadline=$((SECONDS + SPOT_JIT_TIMEOUT_SECONDS))
+    until jit_config="$(metadata jit-config)"; do
+      if [ "${SECONDS}" -ge "${jit_deadline}" ]; then
+        log "Spot VM did not receive a runner configuration"
+        shutdown_now
+      fi
+      sleep "${IDLE_POLL_SECONDS}"
+    done
+  elif ! jit_config="$(metadata jit-config)"; then
     log "no jit-config in metadata"
     shutdown_now
   fi

@@ -99,6 +99,112 @@ def test_insert_adds_the_requested_labels_but_never_overrides_the_managed_ones()
     }
 
 
+def test_spot_insert_preserves_the_lifetime_but_overrides_scheduling() -> None:
+    template = template_response()
+    template.payload["properties"]["scheduling"] = {
+        "provisioningModel": "STANDARD",
+        "onHostMaintenance": "MIGRATE",
+        "preemptible": False,
+        "maxRunDuration": {"seconds": "14400"},
+    }
+    session = FakeSession(get_responses={f"{API}/{TEMPLATE}": [template]})
+    make_compute(session).insert("zone-a", "ghr-1-spot", TEMPLATE, {"ghr-await-jit": "true"}, spot_deadline=2)
+
+    assert session.calls[-1][2]["timeout"] == 2
+    assert session.calls[-1][2]["json"]["scheduling"] == {
+        "provisioningModel": "SPOT",
+        "onHostMaintenance": "TERMINATE",
+        "automaticRestart": False,
+        "instanceTerminationAction": "DELETE",
+        "maxRunDuration": {"seconds": "14400"},
+    }
+
+
+def test_spot_insert_returns_a_capacity_failure_from_the_request() -> None:
+    template = template_response()
+    template.payload["properties"]["scheduling"] = {}
+    session = FakeSession(
+        get_responses={f"{API}/{TEMPLATE}": [template]},
+        post_response=FakeResponse(503, {"error": {"errors": [{"reason": "POOL_CAPACITY_INSUFFICIENT"}]}}),
+    )
+    with pytest.raises(ZoneUnavailable):
+        make_compute(session).insert("zone-a", "ghr-1-spot", TEMPLATE, {}, spot_deadline=2)
+
+
+def test_spot_wait_never_polls_past_the_deadline() -> None:
+    url = f"{API}/projects/p/zones/zone-a/operations/op-1"
+    session = FakeSession(get_responses={url: [FakeResponse(200, {"name": "op-1", "status": "PENDING"})]})
+    compute = make_compute(session)
+    assert not compute.wait_for_spot("zone-a", {"name": "op-1", "status": "PENDING"}, 1.5)
+    assert [call[2]["timeout"] for call in session.calls] == [0.5]
+
+
+def test_spot_wait_returns_when_the_operation_is_done() -> None:
+    session = FakeSession()
+    assert make_compute(session).wait_for_spot("zone-a", {"status": "DONE"}, 1)
+    assert not session.calls
+
+
+def test_spot_requests_fail_if_the_deadline_has_already_expired() -> None:
+    session = FakeSession()
+    compute = make_compute(session)
+    assert not compute.wait_for_spot("zone-a", {"status": "DONE"}, 0)
+    with pytest.raises(TimeoutError, match="Spot capacity deadline expired"):
+        compute.insert("zone-a", "ghr-1-spot", TEMPLATE, {}, spot_deadline=0)
+    assert not session.calls
+
+
+def test_spot_activation_only_updates_the_selected_instance() -> None:
+    vm_url = f"{API}/projects/p/zones/zone-a/instances/ghr-1-spot"
+    vm = {"id": "42", "metadata": {"fingerprint": "fp", "items": [{"key": "ghr-await-jit", "value": "true"}]}}
+    session = FakeSession(get_responses={vm_url: [FakeResponse(200, vm)]})
+    compute = make_compute(session)
+    with pytest.raises(ComputeError, match="changed before registration"):
+        compute.activate_spot("zone-a", "ghr-1-spot", "43", "jit")
+    assert [call[0] for call in session.calls] == ["GET"]
+    compute.activate_spot("zone-a", "ghr-1-spot", "42", "jit")
+    assert session.calls[-1][1] == f"{vm_url}/setMetadata"
+    assert session.calls[-1][2]["json"] == {
+        "fingerprint": "fp",
+        "items": [{"key": "ghr-await-jit", "value": "true"}, {"key": "jit-config", "value": "jit"}],
+    }
+
+
+def test_spot_activation_reports_a_metadata_operation_timeout() -> None:
+    vm_url = f"{API}/projects/p/zones/zone-a/instances/ghr-1-spot"
+    op_url = f"{API}/projects/p/zones/zone-a/operations/op-1"
+    instance = {"id": "42", "metadata": {"fingerprint": "fp", "items": []}}
+    op = FakeResponse(200, {"name": "op-1", "status": "RUNNING"})
+    session = FakeSession(get_responses={vm_url: [FakeResponse(200, instance)], op_url: [op]}, post_response=op)
+    with pytest.raises(ComputeError, match="activation is still pending"):
+        make_compute(session).activate_spot("zone-a", "ghr-1-spot", "42", "jit")
+
+
+@pytest.mark.parametrize(
+    "instance_id, event_time, expected",
+    [
+        ("42", "2026-11-01T01:05:00Z", True),
+        ("43", "2026-11-01T01:05:00Z", False),
+        ("42", "2026-11-01T01:15:00Z", False),
+    ],
+)
+def test_spot_reclaim_uses_instance_id_and_job_execution_window(instance_id, event_time, expected) -> None:
+    url = f"{API}/projects/p/zones/zone-a/operations"
+    session = FakeSession(get_responses={
+        url: [
+            FakeResponse(200, {"nextPageToken": "page-two"}),
+            FakeResponse(200, {"items": [{"status": "DONE", "targetId": instance_id, "insertTime": event_time}]}),
+        ],
+    })
+    compute = make_compute(session)
+    assert compute.was_preempted("zone-a", "ghr-1-spot", "42", "2026-11-01T01:00:00Z", "2026-11-01T01:10:00Z") == expected
+    assert session.calls[1][2]["params"]["pageToken"] == "page-two"
+    assert session.calls[0][2]["params"]["filter"] == (
+        'operationType="compute.instances.preempted" AND '
+        'targetLink="https://www.googleapis.com/compute/v1/projects/p/zones/zone-a/instances/ghr-1-spot"'
+    )
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [

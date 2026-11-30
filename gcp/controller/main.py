@@ -8,13 +8,17 @@ import os
 import traceback
 
 import functions_framework
+import google.auth
 from flask import Request
+from google.auth.transport.requests import AuthorizedSession
 
 from ghr import log
-from ghr.compute import Compute
+from ghr.compute import SCOPES, Compute
 from ghr.config import Config
 from ghr.controller import Controller
 from ghr.github import GitHubApp, GitHubClient
+from ghr.spot import Spot
+from ghr.spot_storage import SpotJournal, SpotQueue
 
 JSON_HEADERS = {"Content-Type": "application/json"}
 
@@ -23,11 +27,16 @@ JSON_HEADERS = {"Content-Type": "application/json"}
 def _controller() -> Controller:
     config = Config.from_env()
     app = GitHubApp(config.app_id, config.installation_id, os.environ["GITHUB_APP_PRIVATE_KEY"])
-    return Controller(
-        config,
-        GitHubClient(app, config.github_org),
-        Compute(config.project, config.name_prefix),
-    )
+    github = GitHubClient(app, config.github_org)
+    if not config.spot_enabled:
+        return Controller(config, github, Compute(config.project, config.name_prefix))
+
+    credentials, _ = google.auth.default(scopes=SCOPES)
+    session = AuthorizedSession(credentials)
+    compute = Compute(config.project, config.name_prefix, session=session)
+    queue = SpotQueue(session, os.environ["SPOT_TASK_QUEUE"], os.environ["SPOT_TASK_URL"], os.environ["SPOT_TASK_INVOKER"])
+    journal = SpotJournal(session, os.environ["SPOT_STATE_BUCKET"])
+    return Controller(config, github, compute, spot=Spot(queue, journal, config, compute, github))
 
 
 def _webhook_secret() -> bytes:
@@ -52,3 +61,13 @@ def reconcile(request: Request) -> tuple[str, int, dict[str, str]]:
         log.error("reconcile failed", detail=str(exc), traceback=traceback.format_exc())
         return json.dumps({"error": "internal error"}), 500, JSON_HEADERS
     return json.dumps(summary), 200, JSON_HEADERS
+
+
+@functions_framework.http
+def spot_task(request: Request) -> tuple[str, int, dict[str, str]]:
+    try:
+        complete = _controller().handle_spot_task(request.get_json())
+    except Exception as exc:
+        log.error("Spot task failed", detail=str(exc), traceback=traceback.format_exc())
+        return json.dumps({"error": "internal error"}), 500, JSON_HEADERS
+    return json.dumps({"complete": complete}), 200 if complete else 409, JSON_HEADERS
