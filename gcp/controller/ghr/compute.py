@@ -14,13 +14,18 @@ from google.auth.transport.requests import AuthorizedSession
 from .timestamps import parse_timestamp
 
 API_URL = "https://compute.googleapis.com/compute/v1"
+# Operation targetLink uses the canonical Compute Engine resource URL.
+COMPUTE_RESOURCE_URL = "https://www.googleapis.com/compute/v1"
 SCOPES = ("https://www.googleapis.com/auth/cloud-platform",)
 REQUEST_TIMEOUT_SECONDS = 15
 OPERATION_POLL_SECONDS = 1.0
 
 # Operation errors meaning "this zone has no capacity right now"; the next
 # zone may have some.
-ZONE_CAPACITY_ERRORS = frozenset({"ZONE_RESOURCE_POOL_EXHAUSTED", "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"})
+ZONE_CAPACITY_ERRORS = frozenset({
+    "ZONE_RESOURCE_POOL_EXHAUSTED", "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS",
+    "REGION_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS", "POOL_CAPACITY_INSUFFICIENT",
+})
 
 # States in which a VM runs or will run a job.
 ACTIVE_STATES = frozenset({"PROVISIONING", "STAGING", "RUNNING"})
@@ -101,13 +106,15 @@ class Compute:
         template: str,
         metadata: dict[str, str],
         labels: dict[str, str] | None = None,
+        *,
+        spot_deadline: float | None = None,
     ) -> dict[str, Any]:
         """Sends the request that creates a VM from the template, and returns its operation.
 
         Raises AlreadyExists. The VM is listed as soon as this returns, so the
         caller's next count includes it. Pass the operation to wait().
         """
-        properties = self._template(template)["properties"]
+        properties = self._template(template, spot_deadline)["properties"]
         items = {item["key"]: item["value"] for item in properties.get("metadata", {}).get("items", [])}
         items.update(metadata)
         body = {
@@ -117,14 +124,25 @@ class Compute:
             "metadata": {"items": [{"key": key, "value": value} for key, value in items.items()]},
             "labels": {**properties.get("labels", {}), **(labels or {}), MANAGED_LABEL: "true", POOL_LABEL: self._pool},
         }
+        if spot_deadline is not None:
+            body["scheduling"] = {
+                **{key: value for key, value in properties["scheduling"].items() if key != "preemptible"},
+                "provisioningModel": "SPOT",
+                "onHostMaintenance": "TERMINATE",
+                "automaticRestart": False,
+                "instanceTerminationAction": "DELETE",
+            }
         response = self._session.post(
             f"{API_URL}/projects/{self._project}/zones/{zone}/instances",
             params={"sourceInstanceTemplate": template},
             json=body,
-            timeout=REQUEST_TIMEOUT_SECONDS,
+            timeout=self._timeout(spot_deadline),
         )
         if response.status_code == 409:
             raise AlreadyExists(name)
+        if spot_deadline is not None and response.status_code >= 400:
+            error = response.json().get("error", {})
+            self._check_capacity(zone, error.get("errors", []))
         _raise_for_status(response, f"create {name} in {zone}")
         return response.json()
 
@@ -148,9 +166,7 @@ class Compute:
         while True:
             if operation.get("status") == "DONE":
                 errors = operation.get("error", {}).get("errors", [])
-                codes = {error.get("code") for error in errors}
-                if codes & ZONE_CAPACITY_ERRORS:
-                    raise ZoneUnavailable(f"{zone}: {', '.join(sorted(codes))}")
+                self._check_capacity(zone, errors)
                 if errors:
                     raise ComputeError(f"{zone}: {errors}")
                 return True
@@ -164,9 +180,77 @@ class Compute:
             _raise_for_status(response, "get operation")
             operation = response.json()
 
-    def _template(self, template: str) -> dict[str, Any]:
+    def wait_for_spot(self, zone: str, operation: dict[str, Any], deadline: float) -> bool:
+        while self._clock() < deadline:
+            if operation.get("status") == "DONE":
+                return self.wait(zone, operation, deadline)
+            self._sleep(min(OPERATION_POLL_SECONDS, deadline - self._clock()))
+            if self._clock() >= deadline:
+                break
+            response = self._session.get(
+                f"{API_URL}/projects/{self._project}/zones/{zone}/operations/{operation['name']}",
+                timeout=self._timeout(deadline),
+            )
+            _raise_for_status(response, "get Spot operation")
+            operation = response.json()
+        return False
+
+    def activate_spot(self, zone: str, name: str, instance_id: str, jit_config: str) -> None:
+        instance_url = f"{API_URL}/projects/{self._project}/zones/{zone}/instances/{name}"
+        response = self._session.get(instance_url, timeout=REQUEST_TIMEOUT_SECONDS)
+        _raise_for_status(response, "get provisioned Spot instance")
+        instance = response.json()
+        if instance["id"] != instance_id:
+            raise ComputeError(f"Spot instance {name} changed before registration")
+        metadata = instance["metadata"]
+        response = self._session.post(
+            f"{instance_url}/setMetadata",
+            json={
+                "fingerprint": metadata["fingerprint"],
+                "items": [*metadata["items"], {"key": "jit-config", "value": jit_config}],
+            },
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        _raise_for_status(response, "activate Spot runner")
+        if not self.wait(zone, response.json(), self._clock() + REQUEST_TIMEOUT_SECONDS):
+            raise ComputeError(f"Spot instance {name} activation is still pending")
+
+    def was_preempted(self, zone: str, name: str, instance_id: str, started_at: str, completed_at: str) -> bool:
+        zone_path = f"projects/{self._project}/zones/{zone}"
+        instance_url = f"{COMPUTE_RESOURCE_URL}/{zone_path}/instances/{name}"
+        params = {"filter": f'operationType="compute.instances.preempted" AND targetLink="{instance_url}"'}
+        started, completed = parse_timestamp(started_at), parse_timestamp(completed_at)
+        while True:
+            response = self._session.get(f"{API_URL}/{zone_path}/operations", params=params, timeout=REQUEST_TIMEOUT_SECONDS)
+            _raise_for_status(response, "list Spot preemptions")
+            page = response.json()
+            if any(
+                op.get("targetId") == instance_id and op.get("status") == "DONE" and "insertTime" in op
+                and started <= parse_timestamp(op["insertTime"]) <= completed
+                for op in page.get("items", [])
+            ):
+                return True
+            if "nextPageToken" not in page:
+                return False
+            params["pageToken"] = page["nextPageToken"]
+
+    def _timeout(self, deadline: float | None) -> float:
+        if deadline is None:
+            return REQUEST_TIMEOUT_SECONDS
+        remaining = deadline - self._clock()
+        if remaining <= 0:
+            raise TimeoutError("Spot capacity deadline expired")
+        return min(REQUEST_TIMEOUT_SECONDS, remaining)
+
+    @staticmethod
+    def _check_capacity(zone: str, errors: list[dict[str, Any]]) -> None:
+        codes = {error.get("code") or error.get("reason") for error in errors} - {None}
+        if codes & ZONE_CAPACITY_ERRORS:
+            raise ZoneUnavailable(f"{zone}: {', '.join(sorted(codes))}")
+
+    def _template(self, template: str, deadline: float | None = None) -> dict[str, Any]:
         if template not in self._templates:
-            response = self._session.get(f"{API_URL}/{template}", timeout=REQUEST_TIMEOUT_SECONDS)
+            response = self._session.get(f"{API_URL}/{template}", timeout=self._timeout(deadline))
             _raise_for_status(response, f"get template {template}")
             self._templates[template] = response.json()
         return self._templates[template]

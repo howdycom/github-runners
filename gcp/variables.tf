@@ -141,6 +141,23 @@ variable "idle_timeout_minutes" {
   default     = 15
 }
 
+variable "spot_enabled" {
+  type        = bool
+  description = "Try Spot VMs for jobs using the standard or heavy runner label with a -spot suffix. These labels use on-demand VMs when disabled."
+  default     = false
+}
+
+variable "spot_capacity_timeout_seconds" {
+  type        = number
+  description = "Total time to obtain a Spot VM across all machine types and zones. Zero pauses Spot provisioning and keeps the queue and reclaim processing."
+  default     = 120
+
+  validation {
+    condition     = var.spot_capacity_timeout_seconds >= 0 && var.spot_capacity_timeout_seconds <= 120 && floor(var.spot_capacity_timeout_seconds) == var.spot_capacity_timeout_seconds
+    error_message = "Use a whole number of seconds from 0 to 120."
+  }
+}
+
 variable "max_vm_lifetime_hours" {
   type        = number
   description = "Compute Engine deletes any runner VM after this many hours. The default matches GitHub's default job timeout (6 hours); jobs on these runners should set timeout-minutes below it."

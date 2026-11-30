@@ -38,7 +38,9 @@ def test_heavy_pool_is_off_unless_configured() -> None:
     config = Config.from_env(ENV)
     assert config.heavy_instance_template == ""
     assert config.heavy_pool() is None
-    assert config.pools() == (config.standard_pool(),)
+    assert tuple(pool.label for pool in config.pools()) == ("gcp-x64", "gcp-x64-spot")
+    assert not config.spot_enabled
+    assert config.spot_capacity_timeout_seconds == 120
 
 
 def test_reads_the_heavy_pool() -> None:
@@ -101,3 +103,30 @@ def test_pools_have_no_fallback_unless_configured() -> None:
 def test_rejects_fallbacks_without_a_heavy_pool() -> None:
     with pytest.raises(ValueError, match="HEAVY_FALLBACK_INSTANCE_TEMPLATES"):
         Config.from_env({**ENV, "HEAVY_FALLBACK_INSTANCE_TEMPLATES": "projects/p/global/instanceTemplates/n2"})
+
+
+@pytest.mark.parametrize("timeout", ["0", "30", "60", "120"])
+def test_reads_spot_settings(timeout: str) -> None:
+    config = Config.from_env({**HEAVY_ENV, "SPOT_ENABLED": "true", "SPOT_CAPACITY_TIMEOUT_SECONDS": timeout})
+    assert config.spot_enabled
+    assert config.spot_capacity_timeout_seconds == int(timeout)
+    standard, heavy, standard_spot, heavy_spot = config.pools()
+    assert standard_spot.spot and heavy_spot.spot
+    assert standard_spot.templates == standard.templates
+    assert heavy_spot.templates == heavy.templates
+    assert (standard_spot.label, heavy_spot.label) == ("gcp-x64-spot", "gcp-x64-heavy-spot")
+
+
+@pytest.mark.parametrize("timeout", ["-1", "121"])
+def test_rejects_out_of_range_spot_timeout(timeout: str) -> None:
+    with pytest.raises(ValueError, match="SPOT_CAPACITY_TIMEOUT_SECONDS"):
+        Config.from_env({**ENV, "SPOT_CAPACITY_TIMEOUT_SECONDS": timeout})
+
+
+def test_spot_cannot_take_over_an_existing_on_demand_label() -> None:
+    env = {**HEAVY_ENV, "HEAVY_RUNNER_LABEL": "gcp-x64-spot"}
+    config = Config.from_env(env)
+    assert tuple(pool.label for pool in config.pools()) == ("gcp-x64", "gcp-x64-spot", "gcp-x64-spot-spot")
+    assert not config.pools()[1].spot
+    with pytest.raises(ValueError, match="Spot labels must be distinct"):
+        Config.from_env({**env, "SPOT_ENABLED": "true"})

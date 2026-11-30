@@ -1,5 +1,5 @@
 locals {
-  controller_env = {
+  controller_env = merge({
     GCP_PROJECT             = var.project_id
     ZONES                   = join(",", var.zones)
     INSTANCE_TEMPLATE       = google_compute_instance_template.runner["standard"].id
@@ -9,16 +9,23 @@ locals {
       for type in var.heavy_fallback_machine_types : google_compute_instance_template.runner["heavy-${type}"].id
       if var.heavy_machine_type != null
     ])
-    HEAVY_RUNNER_LABEL     = var.heavy_runner_label
-    NAME_PREFIX            = var.name_prefix
-    RUNNER_LABEL           = var.runner_label
-    RUNNER_GROUP           = var.runner_group
-    GITHUB_ORG             = var.github_org
-    GITHUB_APP_ID          = var.github_app_id
-    GITHUB_INSTALLATION_ID = var.github_app_installation_id
-    REPOSITORIES           = join(",", var.repositories)
-    IDLE_TIMEOUT_SECONDS   = tostring(var.idle_timeout_minutes * 60)
-  }
+    HEAVY_RUNNER_LABEL            = var.heavy_runner_label
+    NAME_PREFIX                   = var.name_prefix
+    RUNNER_LABEL                  = var.runner_label
+    RUNNER_GROUP                  = var.runner_group
+    GITHUB_ORG                    = var.github_org
+    GITHUB_APP_ID                 = var.github_app_id
+    GITHUB_INSTALLATION_ID        = var.github_app_installation_id
+    REPOSITORIES                  = join(",", var.repositories)
+    IDLE_TIMEOUT_SECONDS          = tostring(var.idle_timeout_minutes * 60)
+    SPOT_ENABLED                  = tostring(var.spot_enabled)
+    SPOT_CAPACITY_TIMEOUT_SECONDS = tostring(var.spot_capacity_timeout_seconds)
+    }, var.spot_enabled ? {
+    SPOT_TASK_QUEUE   = google_cloud_tasks_queue.spot[0].id
+    SPOT_TASK_URL     = "https://${var.region}-${var.project_id}.cloudfunctions.net/${var.name_prefix}-spot-task"
+    SPOT_TASK_INVOKER = google_service_account.spot_task[0].email
+    SPOT_STATE_BUCKET = google_storage_bucket.spot[0].name
+  } : {})
 
   controller_secrets = {
     GITHUB_APP_PRIVATE_KEY = var.github_app_private_key_secret
@@ -45,7 +52,7 @@ resource "google_project_iam_custom_role" "controller_compute" {
   role_id     = "${replace(var.name_prefix, "-", "_")}_runner_controller"
   title       = "GitHub runner controller (${var.name_prefix})"
   description = "Creates and deletes the GitHub runner VMs of the ${var.name_prefix} stack."
-  permissions = [
+  permissions = concat([
     "compute.disks.create",
     "compute.disks.delete", # the boot disk is auto-deleted with its VM
     "compute.images.useReadOnly",
@@ -60,7 +67,7 @@ resource "google_project_iam_custom_role" "controller_compute" {
     "compute.subnetworks.use",
     "compute.subnetworks.useExternalIp",
     "compute.zoneOperations.get",
-  ]
+  ], var.spot_enabled ? ["compute.zoneOperations.list"] : [])
 
   depends_on = [google_project_service.required]
 }
@@ -181,8 +188,8 @@ resource "google_storage_bucket_object" "controller" {
 # --- Functions --------------------------------------------------------------
 
 locals {
-  # Both functions run the same source and settings. The key is the entry point.
-  controller_functions = {
+  # The functions run the same source and settings. The key is the entry point.
+  controller_functions = merge({
     # Receives GitHub's workflow_job webhooks. It is reachable from the
     # internet, because GitHub has to reach it; every request must carry a
     # valid HMAC signature made with the webhook secret. Each request waits up
@@ -199,13 +206,18 @@ locals {
       timeout_seconds    = 110
       max_instance_count = 1
     }
-  }
+    }, var.spot_enabled ? {
+    spot_task = {
+      timeout_seconds    = 220
+      max_instance_count = 100
+    }
+  } : {})
 }
 
 resource "google_cloudfunctions2_function" "controller" {
   for_each = local.controller_functions
 
-  name     = "${var.name_prefix}-${each.key}"
+  name     = "${var.name_prefix}-${replace(each.key, "_", "-")}"
   location = var.region
 
   build_config {
@@ -246,6 +258,10 @@ resource "google_cloudfunctions2_function" "controller" {
     google_storage_bucket_iam_member.build_source,
     google_project_iam_member.build_function_sources,
     google_secret_manager_secret_iam_member.controller,
+    google_cloud_tasks_queue_iam_member.spot_enqueue,
+    google_service_account_iam_member.spot_task_act_as,
+    google_service_account_iam_member.spot_task_agent,
+    google_storage_bucket_iam_member.spot_journal,
   ]
 }
 

@@ -115,6 +115,18 @@ def test_generate_jit_config_name_taken(private_key: rsa.RSAPrivateKey) -> None:
         client.generate_jit_config("ghr-1", 7, ("gcp-x64",))
 
 
+def test_spot_reclaim_uses_the_job_rerun_endpoint(private_key: rsa.RSAPrivateKey) -> None:
+    client, session = make_client(private_key, {
+        ("GET", "/repos/example-org/app/actions/jobs/2"): [FakeResponse(200, {"status": "queued"})],
+        ("GET", "/repos/example-org/app/actions/runs/1"): [FakeResponse(200, {"conclusion": "failure"})],
+        ("POST", "/repos/example-org/app/actions/jobs/2/rerun"): [FakeResponse(201)],
+    })
+    assert client.get_job("app", 2) == {"status": "queued"}
+    assert client.get_run("app", 1) == {"conclusion": "failure"}
+    client.rerun_job("app", 2)
+    assert session.calls[-1][0:2] == ("POST", "https://api.github.com/repos/example-org/app/actions/jobs/2/rerun")
+
+
 @pytest.mark.parametrize(("status", "expected"), [(200, True), (204, True), (404, True), (422, False)])
 def test_delete_runner(private_key: rsa.RSAPrivateKey, status: int, expected: bool) -> None:
     client, _ = make_client(private_key, {("DELETE", "/orgs/example-org/actions/runners/5"): [FakeResponse(status)]})

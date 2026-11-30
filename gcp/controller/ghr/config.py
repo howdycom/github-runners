@@ -9,6 +9,7 @@ from dataclasses import dataclass
 # Labels every runner registers with. A job is ours only when all of its
 # runs-on labels are in this set and it asks for the custom label.
 DEFAULT_RUNNER_LABELS = ("self-hosted", "linux", "x64")
+DEFAULT_SPOT_TIMEOUT_SECONDS = 120
 
 
 def _split(value: str) -> tuple[str, ...]:
@@ -24,6 +25,7 @@ class RunnerPool:
     template: str
     # Tried in order when no zone has capacity for the template above.
     fallback_templates: tuple[str, ...] = ()
+    spot: bool = False
 
     @property
     def runner_labels(self) -> tuple[str, ...]:
@@ -53,6 +55,8 @@ class Config:
     # Other machine types for the heavy pool, used in order when no zone has
     # capacity for heavy_instance_template.
     heavy_fallback_instance_templates: tuple[str, ...] = ()
+    spot_enabled: bool = False
+    spot_capacity_timeout_seconds: int = DEFAULT_SPOT_TIMEOUT_SECONDS
 
     def standard_pool(self) -> RunnerPool:
         return RunnerPool("standard", self.runner_label, self.instance_template)
@@ -69,9 +73,14 @@ class Config:
 
     def pools(self) -> tuple[RunnerPool, ...]:
         heavy = self.heavy_pool()
-        if heavy is None:
-            return (self.standard_pool(),)
-        return (self.standard_pool(), heavy)
+        pools = (self.standard_pool(),) if heavy is None else (self.standard_pool(), heavy)
+        labels = {pool.label for pool in pools}
+        spot_pools = tuple(
+            RunnerPool(pool.name + "-spot", pool.label + "-spot", pool.template, pool.fallback_templates, spot=True)
+            for pool in pools
+            if pool.label + "-spot" not in labels
+        )
+        return (*pools, *spot_pools)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Config:
@@ -86,6 +95,12 @@ class Config:
             raise ValueError("HEAVY_RUNNER_LABEL must differ from RUNNER_LABEL")
         if heavy_fallbacks and not heavy_template:
             raise ValueError("HEAVY_FALLBACK_INSTANCE_TEMPLATES needs HEAVY_INSTANCE_TEMPLATE")
+        spot_enabled = env.get("SPOT_ENABLED") == "true"
+        if spot_enabled and heavy_template and ({runner_label + "-spot", runner_label} & {heavy_label, heavy_label + "-spot"}):
+            raise ValueError("Standard and heavy Spot labels must be distinct")
+        spot_timeout = int(env.get("SPOT_CAPACITY_TIMEOUT_SECONDS", str(DEFAULT_SPOT_TIMEOUT_SECONDS)))
+        if not 0 <= spot_timeout <= DEFAULT_SPOT_TIMEOUT_SECONDS:
+            raise ValueError("SPOT_CAPACITY_TIMEOUT_SECONDS must be between 0 and 120")
         return cls(
             project=env["GCP_PROJECT"],
             zones=zones,
@@ -101,4 +116,6 @@ class Config:
             heavy_instance_template=heavy_template,
             heavy_runner_label=heavy_label,
             heavy_fallback_instance_templates=heavy_fallbacks,
+            spot_enabled=spot_enabled,
+            spot_capacity_timeout_seconds=spot_timeout,
         )

@@ -1,5 +1,5 @@
 resource "google_project_service" "required" {
-  for_each = toset([
+  for_each = toset(concat([
     "artifactregistry.googleapis.com",
     "cloudbuild.googleapis.com",
     "cloudfunctions.googleapis.com",
@@ -8,7 +8,7 @@ resource "google_project_service" "required" {
     "iam.googleapis.com",
     "run.googleapis.com",
     "secretmanager.googleapis.com",
-  ])
+  ], var.spot_enabled ? ["cloudtasks.googleapis.com"] : []))
 
   service            = each.value
   disable_on_destroy = false

@@ -134,17 +134,30 @@ class GitHubClient:
         _raise_for_status(response, "get repository")
         return response.json()
 
+    def get_job(self, repository: str, job_id: int) -> dict[str, Any]:
+        response = self._app.request("GET", f"/repos/{self._org}/{repository}/actions/jobs/{job_id}")
+        _raise_for_status(response, "get workflow job")
+        return response.json()
+
+    def get_run(self, repository: str, run_id: int) -> dict[str, Any]:
+        response = self._app.request("GET", f"/repos/{self._org}/{repository}/actions/runs/{run_id}")
+        _raise_for_status(response, "get workflow run")
+        return response.json()
+
+    def rerun_job(self, repository: str, job_id: int) -> None:
+        response = self._app.request("POST", f"/repos/{self._org}/{repository}/actions/jobs/{job_id}/rerun")
+        _raise_for_status(response, "rerun reclaimed workflow job")
+
+    def current_jobs(self, repository: str, run_id: int) -> Iterator[dict[str, Any]]:
+        return self._paginate(f"/repos/{self._org}/{repository}/actions/runs/{run_id}/jobs", "jobs", {"filter": "latest"})
+
     def queued_jobs(self, repository: str) -> list[dict[str, Any]]:
         """Queued jobs of one repository, including those in runs already in progress."""
         jobs: list[dict[str, Any]] = []
         for status in ("queued", "in_progress"):
             runs = self._paginate(f"/repos/{self._org}/{repository}/actions/runs", "workflow_runs", {"status": status})
             for run in runs:
-                for job in self._paginate(
-                    f"/repos/{self._org}/{repository}/actions/runs/{run['id']}/jobs",
-                    "jobs",
-                    {"filter": "latest"},
-                ):
+                for job in self.current_jobs(repository, run["id"]):
                     if job["status"] == "queued":
                         jobs.append(job)
         return jobs

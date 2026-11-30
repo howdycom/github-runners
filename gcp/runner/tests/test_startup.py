@@ -138,6 +138,28 @@ def test_powers_off_without_a_jit_config(harness: Harness) -> None:
     assert "systemctl poweroff" in harness.calls()
 
 
+def test_unselected_spot_vm_powers_off_without_registering(harness: Harness) -> None:
+    harness.set_metadata("ghr-await-jit", "true")
+    result = harness.call_function("SPOT_JIT_TIMEOUT_SECONDS=0; run_one_job")
+    assert result.returncode == 0
+    assert "Spot VM did not receive a runner configuration" in result.stdout
+    assert "systemctl poweroff" in harness.calls()
+    assert not any(call.startswith("runuser") for call in harness.calls())
+
+
+def test_selected_spot_vm_waits_for_jit_config(harness: Harness) -> None:
+    harness.set_metadata("ghr-await-jit", "true")
+    harness.set_metadata("idle-timeout-seconds", "1")
+    harness.marker.touch()
+    script = harness.runner_dir / "run.sh"
+    script.write_text("#!/bin/bash\nexit 0\n")
+    script.chmod(0o755)
+    result = harness.call_function('(sleep 0.2; printf config > "$FAKE_METADATA/jit-config") & run_one_job')
+    assert result.returncode == 0
+    assert "ghr: starting runner" in result.stdout
+    assert any(call.startswith("runuser") and call.endswith("--jitconfig config") for call in harness.calls())
+
+
 def test_a_failed_metadata_read_in_a_substitution_stops_the_install(harness: Harness) -> None:
     # No runner-version in metadata: the install must stop before apt-get,
     # instead of carrying the trap's log text on as the version.

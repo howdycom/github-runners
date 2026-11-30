@@ -163,6 +163,8 @@ class FakeCompute:
         template: str,
         metadata: dict[str, str],
         labels: dict[str, str] | None = None,
+        *,
+        spot_deadline: float | None = None,
     ) -> dict[str, Any]:
         self.inserts.append((zone, name, metadata))
         self.insert_labels[name] = dict(labels or {})
@@ -178,7 +180,7 @@ class FakeCompute:
         # The real insert copies the labels of the instance template.
         created = instance(name, "PROVISIONING", zone, age_seconds=0, labels={**self.template_labels[template], **(labels or {})})
         self.instances[name] = created
-        return {"zone": zone, "full": False}
+        return {"zone": zone, "full": False, "targetId": "123456789"}
 
     def wait(self, zone: str, operation: dict[str, Any], deadline: float) -> bool:
         if operation["full"]:
