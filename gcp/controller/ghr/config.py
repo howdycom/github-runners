@@ -99,8 +99,8 @@ class Config:
         if spot_enabled and heavy_template and ({runner_label + "-spot", runner_label} & {heavy_label, heavy_label + "-spot"}):
             raise ValueError("Standard and heavy Spot labels must be distinct")
         spot_timeout = int(env.get("SPOT_CAPACITY_TIMEOUT_SECONDS", str(DEFAULT_SPOT_TIMEOUT_SECONDS)))
-        if not 1 <= spot_timeout <= DEFAULT_SPOT_TIMEOUT_SECONDS:
-            raise ValueError("SPOT_CAPACITY_TIMEOUT_SECONDS must be between 1 and 120")
+        if not 0 <= spot_timeout <= DEFAULT_SPOT_TIMEOUT_SECONDS:
+            raise ValueError("SPOT_CAPACITY_TIMEOUT_SECONDS must be between 0 and 120")
         return cls(
             project=env["GCP_PROJECT"],
             zones=zones,

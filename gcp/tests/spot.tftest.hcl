@@ -54,3 +54,17 @@ run "spot_timeout_and_private_worker" {
     error_message = "The task invoker must be able to reach the private Spot worker."
   }
 }
+
+run "spot_provisioning_paused" {
+  command = plan
+
+  variables {
+    spot_enabled                  = true
+    spot_capacity_timeout_seconds = 0
+  }
+
+  assert {
+    condition     = length(google_cloud_tasks_queue.spot) == 1 && local.controller_env.SPOT_CAPACITY_TIMEOUT_SECONDS == "0"
+    error_message = "Pausing Spot must keep the task queue for reclaim recovery."
+  }
+}

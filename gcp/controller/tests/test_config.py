@@ -105,7 +105,7 @@ def test_rejects_fallbacks_without_a_heavy_pool() -> None:
         Config.from_env({**ENV, "HEAVY_FALLBACK_INSTANCE_TEMPLATES": "projects/p/global/instanceTemplates/n2"})
 
 
-@pytest.mark.parametrize("timeout", ["30", "60", "120"])
+@pytest.mark.parametrize("timeout", ["0", "30", "60", "120"])
 def test_reads_spot_settings(timeout: str) -> None:
     config = Config.from_env({**HEAVY_ENV, "SPOT_ENABLED": "true", "SPOT_CAPACITY_TIMEOUT_SECONDS": timeout})
     assert config.spot_enabled
@@ -117,7 +117,7 @@ def test_reads_spot_settings(timeout: str) -> None:
     assert (standard_spot.label, heavy_spot.label) == ("gcp-x64-spot", "gcp-x64-heavy-spot")
 
 
-@pytest.mark.parametrize("timeout", ["0", "121"])
+@pytest.mark.parametrize("timeout", ["-1", "121"])
 def test_rejects_out_of_range_spot_timeout(timeout: str) -> None:
     with pytest.raises(ValueError, match="SPOT_CAPACITY_TIMEOUT_SECONDS"):
         Config.from_env({**ENV, "SPOT_CAPACITY_TIMEOUT_SECONDS": timeout})

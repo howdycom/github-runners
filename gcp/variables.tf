@@ -149,12 +149,12 @@ variable "spot_enabled" {
 
 variable "spot_capacity_timeout_seconds" {
   type        = number
-  description = "Total time to obtain a Spot VM across all machine types and zones before requesting an on-demand VM."
+  description = "Total time to obtain a Spot VM across all machine types and zones. Zero pauses Spot provisioning and keeps the queue and reclaim processing."
   default     = 120
 
   validation {
-    condition     = var.spot_capacity_timeout_seconds >= 1 && var.spot_capacity_timeout_seconds <= 120 && floor(var.spot_capacity_timeout_seconds) == var.spot_capacity_timeout_seconds
-    error_message = "Use a whole number of seconds from 1 to 120."
+    condition     = var.spot_capacity_timeout_seconds >= 0 && var.spot_capacity_timeout_seconds <= 120 && floor(var.spot_capacity_timeout_seconds) == var.spot_capacity_timeout_seconds
+    error_message = "Use a whole number of seconds from 0 to 120."
   }
 }
 

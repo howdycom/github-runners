@@ -65,7 +65,9 @@ No pool has a cap: every queued job gets a VM at once. The regional CPU quota is
 
 Set `spot_enabled = true` to offer Spot on the `gcp-x64-spot` and `gcp-x64-heavy-spot` labels. Each label uses the corresponding pool's machine types and the configured `zones`. If all candidates report no capacity, the controller requests an on-demand VM immediately. Otherwise it requests on-demand after `spot_capacity_timeout_seconds` (default 120). The zones and machine types share this time limit. Set the value to 30 or 60 to shorten the wait.
 
-Spot VMs use the same maximum runtime as on-demand VMs. Compute Engine deletes them on reclaim. The controller gives a Spot VM its runner configuration only after the create succeeds within the time limit. The on-demand fallback serves the original Spot label. Set `spot_enabled = false` to serve that label on-demand for new jobs.
+Spot VMs use the same maximum runtime as on-demand VMs. Compute Engine deletes them on reclaim. The controller gives a Spot VM its runner configuration only after the create succeeds within the time limit. The on-demand fallback serves the original Spot label.
+
+Set `spot_capacity_timeout_seconds = 0` to pause Spot provisioning while the worker handles reclaims for existing jobs. Restore a positive timeout to resume Spot. Set `spot_enabled = false` to remove the Spot infrastructure and serve the Spot labels on-demand. Cloud Tasks reserves a deleted queue name for three days. [Cloud Tasks queue deletion](https://docs.cloud.google.com/tasks/docs/manage-queues-and-tasks#delete_queues)
 
 Enable **Actions: Read and write** for the GitHub App before using Spot. The controller requests a job rerun after GitHub completes the workflow and Compute Engine confirms a reclaim during that job. It checks for cancellation and records the request once. GitHub also reruns any jobs that depend on the selected job. Use Spot only for jobs that are safe to repeat.
 

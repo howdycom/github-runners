@@ -170,6 +170,15 @@ def test_spot_heavy_pool_tries_its_configured_fallback_machine_type() -> None:
     assert "fallback-1001" not in h.queue.tasks
 
 
+def test_zero_spot_timeout_starts_an_on_demand_vm_without_trying_spot() -> None:
+    h = Harness(0)
+    h.webhook("queued")
+    h.run("provision-1001")
+    h.run("fallback-1001")
+    assert h.compute.spot_deadlines == []
+    assert h.compute.insert_labels["ghr-1001"]["ghr_provisioning"] == "on-demand"
+
+
 def test_on_demand_label_never_queues_a_spot_task() -> None:
     h = Harness()
     headers, body = webhook_request("queued", job(labels=("self-hosted", "gcp-x64-heavy")))
