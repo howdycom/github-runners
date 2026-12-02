@@ -125,9 +125,13 @@ class Compute:
             "labels": {**properties.get("labels", {}), **(labels or {}), MANAGED_LABEL: "true", POOL_LABEL: self._pool},
         }
         if spot_deadline is not None:
+            # The VM is created from the template, so a key left out of this body keeps the
+            # template's value. Templates set preemptible=false, and Compute Engine rejects
+            # that with provisioningModel=SPOT, so send preemptible=true explicitly.
             body["scheduling"] = {
-                **{key: value for key, value in properties["scheduling"].items() if key != "preemptible"},
+                **properties["scheduling"],
                 "provisioningModel": "SPOT",
+                "preemptible": True,
                 "onHostMaintenance": "TERMINATE",
                 "automaticRestart": False,
                 "instanceTerminationAction": "DELETE",
