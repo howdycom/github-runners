@@ -100,6 +100,8 @@ def test_insert_adds_the_requested_labels_but_never_overrides_the_managed_ones()
 
 
 def test_spot_insert_preserves_the_lifetime_but_overrides_scheduling() -> None:
+    # The VM is created from the template, so a key left out of the request keeps the
+    # template's value. Compute Engine rejects preemptible=false with provisioningModel=SPOT.
     template = template_response()
     template.payload["properties"]["scheduling"] = {
         "provisioningModel": "STANDARD",
@@ -113,6 +115,7 @@ def test_spot_insert_preserves_the_lifetime_but_overrides_scheduling() -> None:
     assert session.calls[-1][2]["timeout"] == 2
     assert session.calls[-1][2]["json"]["scheduling"] == {
         "provisioningModel": "SPOT",
+        "preemptible": True,
         "onHostMaintenance": "TERMINATE",
         "automaticRestart": False,
         "instanceTerminationAction": "DELETE",
